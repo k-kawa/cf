@@ -252,23 +252,65 @@ Status legend: **✅ Compatible** (native Rust implementation) · **🟡 Partial
 
 ---
 
-## Architecture
+## How It Is Implemented
+
+### 1. Data-Driven OpenAPI Execution Engine
+Rather than generating 3,000+ Rust source files (which would bloat compile times and binary size), `cf` embeds the official Cloudflare `cf` v1.0 OpenAPI metadata and schemas directly into the binary as gzip-compressed assets (`include_bytes!`, ~700 KB total):
+
+- `assets/commands.json.gz` — 3,035 generated Cloudflare OpenAPI command definitions (~479 KB)
+- `assets/hand-written-commands.json.gz` — 51 built-in command definitions (~7.7 KB)
+- `assets/schemas.json.gz` — path, query, and request body schemas (~210 KB)
+
+At runtime, `src/registry.rs` lazily inflates and indexes the command tree in memory via `OnceLock`. A single schema-driven engine (`src/parser.rs` + `src/executor.rs`) handles:
+
+- Longest-prefix command resolution (`cf <product> [group…] <operation>`)
+- Command-specific boolean/scalar/JSON flag parsing, `@file` loading, `enum` validation, and dot-nested JSON body construction
+- Automatic splitting of CLI flags into URL path params, query parameters (mapping kebab-case flags to snake_case or dotted query keys such as `account.id`), JSON bodies, or `multipart/form-data` uploads
+- Exact `--dry-run` request previews without hitting the network
+
+### 2. Pure Rust Networking, Auth, & Crypto
+- **HTTP & TLS (`src/api.rs`)**: Uses `reqwest` (`blocking` + `rustls`), eliminating both Node.js and system OpenSSL dependencies. Handles Cloudflare API envelope unwrapping (`{ success, result, result_info, errors }`), retry with exponential backoff / `Retry-After` on `408`/`429`/`5xx`, and automatic resolution of `{account_id}` and `{zone_id}` (accepting either a 32-char hex ID or a domain name).
+- **Auth & Keyring (`src/auth.rs`)**: Implements OAuth 2.0 PKCE browser login (using a lightweight `std::net::TcpListener` callback server on `127.0.0.1:8877`), OAuth 2.0 Device Authorization Grant (`--device`), automatic `refresh_token` renewal, and optional AES-256-GCM credential encryption (`--use-keyring` + macOS Keychain).
+
+### 3. Zero-Node.js Build, Config, & Local Simulation
+- **TypeScript Stripper & ESM Bundler (`src/ts_strip.rs`)**: Strips TypeScript type annotations (`import type`, `interface`, `type`, parameter/return/variable annotations, `as` assertions) and inlines relative local imports (`./...`) in Pure Rust so `cf build` and `cf deploy` produce valid Cloudflare Workers ES Modules (`.cloudflare/output/v1/index.mjs`) without Node.js or esbuild.
+- **Unified Config Loader (`src/config.rs`)**: Parses `cloudflare.config.ts` (including `defineConfig({ ... })`), `wrangler.toml`, `wrangler.jsonc`, and `wrangler.json` with `-m/--mode` environment overrides.
+- **Local Resource Simulation (`src/local.rs`)**: Emulates KV (with TTL expiration), R2 (blobs + metadata + bulk delete), and D1 (local SQLite via `sqlite3`) under `~/.config/cloudflare/state` (or `--persist-to <dir>`) when `--local` is passed, refusing to fall through to production for unsupported operations.
+- **Companion Binary Delegation**: `cf access *` and `cf tunnels *` delegate to `cloudflared`, and `cf containers *` delegates image build/push to `docker` while calling Cloudflare's Container Registry API directly.
+
+### Project Layout
 
 ```text
 assets/
   commands.json.gz               # 3,035 generated Cloudflare OpenAPI commands (~479 KB)
-  hand-written-commands.json.gz  # Built-in command metadata (~7.7 KB)
+  hand-written-commands.json.gz  # 51 built-in command specs (~7.7 KB)
   schemas.json.gz                # Path/query/body schemas (~210 KB)
 src/
-  main.rs                        # Entrypoint & command dispatch
+  main.rs                        # Entrypoint, dispatch, unit & mock-API E2E tests
   registry.rs                    # Embedded gzip metadata loader, tree lookup, help & search
-  parser.rs                      # Global/command flag parser, @file loader, type coercion
-  executor.rs                    # Schema-driven API command executor & --dry-run engine
-  api.rs                         # Cloudflare HTTP client (reqwest + rustls), retry & auto-ID resolution
-  auth.rs                        # Token resolution, profile store, OAuth 2.0 PKCE & refresh
+  parser.rs                      # Global/command flag parser, @file loader, type coercion, nested JSON
+  executor.rs                    # Schema-driven API executor, enum validation, multipart & --dry-run
+  api.rs                         # Cloudflare HTTP client (reqwest + rustls), retries & auto-ID resolution
+  auth.rs                        # Token resolution, profile store, OAuth PKCE/device, AES-GCM keyring
+  config.rs                      # cloudflare.config.ts / wrangler.toml / wrangler.jsonc parser
+  ts_strip.rs                    # Pure Rust TypeScript stripper & local ESM bundler
+  local.rs                       # --local persisted KV, R2, and D1 simulation
   output.rs                      # JSON stdout (colorized on TTY) & stderr logging
-  commands/                      # Built-in commands (auth, cli, schema, docs, complete, d1, ai, init)
+  commands/                      # All 51 built-in commands:
+    access.rs, ai.rs, auth.rs, cli.rs, complete.rs, containers.rs,
+    d1.rs, docs.rs, init.rs, migrate.rs, pages.rs, registrar.rs,
+    schema.rs, tools.rs, tunnels.rs, workers.rs
 ```
+
+---
+
+## How Compatibility Is Guaranteed
+
+1. **Single Source of Truth from Official Metadata**: Because all 3,035+ API command definitions and schemas are sourced directly from official `cf` v1.0's generated OpenAPI metadata, command paths, option names, HTTP methods, endpoint templates, and `cf schema` outputs stay structurally aligned by construction.
+2. **Automated 51/51 Built-in Command Coverage Test**: The unit test `all_51_hand_written_commands_are_dispatched_by_builtin_handler` iterates over every entry in `hand-written-commands.json` and verifies that every single one is routed and handled by `try_handle_builtin`. Any missing or broken built-in command immediately fails `cargo test` and CI.
+3. **Exact JSON Parity Verification Against Official `cf`**: Representative commands across GET/POST/DELETE, path/query/body params, `schema`, `cli search --dry-run`, and `auth list` are compared side-by-side against the official Node.js `cf` binary under `NO_COLOR=1 CF_QUIET=1` to verify **exact JSON equivalence** (field names, value types, `pathParams`, `query`, `bodyKind`, and `stdout`/`stderr` separation).
+4. **Drop-in Credential & Output Contract**: Reads and writes the exact same `~/.config/cloudflare/config/<profile>.json` and `~/.config/cloudflare/profiles/directory-bindings.json` files as official `cf`, follows the same credential precedence (`CLOUDFLARE_API_TOKEN` → `--profile` → directory binding → `default`), and guarantees structured JSON on `stdout` even when `--quiet` / `CF_QUIET=1` is set.
+5. **Mock Cloudflare API E2E Tests & Multi-Platform CI**: `src/main.rs` spins up a local `TcpListener` mock Cloudflare API server to test real HTTP requests end-to-end—verifying `Authorization: Bearer` headers, single-account auto-resolution, domain-to-Zone-ID lookup, `503` retry recovery, and envelope unwrapping. GitHub Actions runs `cargo test` on every push/PR and builds native release binaries across all 5 target platforms (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`).
 
 ---
 
