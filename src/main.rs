@@ -302,7 +302,10 @@ export default {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
-                assert!(req.contains("Authorization: Bearer test-token-123"));
+                assert!(
+                    req.to_lowercase().contains("authorization: bearer test-token-123"),
+                    "missing auth header in request: {req}"
+                );
 
                 let (status, body) = if first_line.starts_with("GET /accounts") {
                     (
