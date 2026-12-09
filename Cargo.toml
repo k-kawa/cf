@@ -1,0 +1,29 @@
+[package]
+name = "cf"
+version = "1.0.0"
+edition = "2021"
+description = "Pure Rust Cloudflare CLI compatible with Cloudflare cf v1.0 (zero Node.js dependencies)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/k-kawa/cf"
+
+[[bin]]
+name = "cf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1.1"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "form"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+url = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
