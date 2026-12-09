@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
     let quiet = output::is_quiet(parsed.global.quiet);
+    let dry_run = parsed.get_bool("dry-run");
     if sub.is_empty() || (sub.len() == 1 && parsed.global.help) {
         print_help();
         return Ok(());
@@ -16,12 +17,48 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
     match sub[0].as_str() {
         "login" => {
             if parsed.global.help {
-                println!("cf auth login [--no-browser] [--profile <name>]\n\nAuthenticate with Cloudflare via OAuth 2.0 PKCE.");
+                println!(
+                    "cf auth login [--browser] [--device] [--scopes <scopes>] [--use-keyring|--no-use-keyring] [--force] [--dry-run]\n\nAuthenticate with Cloudflare via OAuth 2.0."
+                );
                 return Ok(());
             }
             let profile = parsed.global.profile.as_deref().unwrap_or("default");
+            let use_device = parsed.get_bool("device");
             let open_browser = !parsed.has_flag("browser") || parsed.get_bool("browser");
-            let creds = auth::oauth_browser_login(profile, open_browser)?;
+            let custom_scopes: Option<Vec<String>> = parsed
+                .get_str("scopes")
+                .map(|s| s.split([',', ' ']).filter(|x| !x.is_empty()).map(str::to_string).collect());
+
+            if parsed.has_flag("use-keyring") {
+                let enable = parsed.get_bool("use-keyring");
+                if !dry_run {
+                    let mut prefs = auth::read_preferences();
+                    prefs.keyring_enabled = enable;
+                    auth::write_preferences(&prefs)?;
+                }
+            }
+
+            if dry_run {
+                output::print_json(
+                    &json!({
+                        "command": "cf auth login",
+                        "profile": profile,
+                        "flow": if use_device { "device" } else { "browser-pkce" },
+                        "useKeyring": if parsed.has_flag("use-keyring") { parsed.get_bool("use-keyring") } else { auth::is_keyring_enabled() },
+                        "scopes": custom_scopes,
+                    }),
+                    quiet,
+                );
+                return Ok(());
+            }
+
+            let creds = if use_device {
+                auth::oauth_device_login(profile, custom_scopes.as_deref())?
+            } else {
+                let c = auth::oauth_browser_login(profile, open_browser)?;
+                auth::save_credentials(profile, &c)?;
+                c
+            };
             output::print_success(&format!("Logged in to profile '{profile}'."), quiet);
             output::print_json(
                 &json!({
@@ -34,7 +71,12 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
             Ok(())
         }
         "logout" => {
+            if dry_run {
+                output::print_json(&json!({ "command": "cf auth logout", "profile": "default" }), quiet);
+                return Ok(());
+            }
             let removed = auth::delete_credentials("default")?;
+            let _ = std::fs::remove_file(auth::encrypted_profile_path("default"));
             if removed {
                 output::print_success("Logged out (removed default profile credentials).", quiet);
             } else {
@@ -43,6 +85,10 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
             Ok(())
         }
         "whoami" => {
+            if dry_run {
+                output::print_json(&json!({ "command": "cf auth whoami", "profile": parsed.global.profile }), quiet);
+                return Ok(());
+            }
             let resolved = match auth::resolve_auth(parsed.global.profile.as_deref()) {
                 Ok(r) => r,
                 Err(_) => {
@@ -105,7 +151,7 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
             let items: Vec<Value> = profiles
                 .into_iter()
                 .map(|name| {
-                    let creds = auth::read_credentials(&name);
+                    let creds = auth::load_credentials(&name);
                     json!({
                         "name": name,
                         "active": name == active,
@@ -118,10 +164,28 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
         }
         "create" => {
             let Some(name) = sub.get(1) else {
-                bail!("Usage: cf auth create <name>");
+                bail!("Usage: cf auth create <name> [--device] [--no-browser] [--scopes <scopes>]");
             };
+            let use_device = parsed.get_bool("device");
             let open_browser = !parsed.has_flag("browser") || parsed.get_bool("browser");
-            let creds = auth::oauth_browser_login(name, open_browser)?;
+            if dry_run {
+                output::print_json(
+                    &json!({
+                        "command": "cf auth create",
+                        "profile": name,
+                        "flow": if use_device { "device" } else { "browser-pkce" },
+                    }),
+                    quiet,
+                );
+                return Ok(());
+            }
+            let creds = if use_device {
+                auth::oauth_device_login(name, None)?
+            } else {
+                let c = auth::oauth_browser_login(name, open_browser)?;
+                auth::save_credentials(name, &c)?;
+                c
+            };
             output::print_success(&format!("Created and authenticated profile '{name}'."), quiet);
             output::print_json(
                 &json!({
@@ -136,8 +200,13 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
             let Some(name) = sub.get(1) else {
                 bail!("Usage: cf auth delete <name>");
             };
+            if dry_run {
+                output::print_json(&json!({ "command": "cf auth delete", "profile": name }), quiet);
+                return Ok(());
+            }
             let removed = auth::delete_credentials(name)?;
-            if removed {
+            let enc_removed = std::fs::remove_file(auth::encrypted_profile_path(name)).is_ok();
+            if removed || enc_removed {
                 output::print_success(&format!("Deleted profile '{name}'."), quiet);
             } else {
                 bail!("Profile '{name}' does not exist.");
@@ -146,26 +215,53 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
         }
         "activate" => {
             let Some(name) = sub.get(1) else {
-                bail!("Usage: cf auth activate <name>");
+                bail!("Usage: cf auth activate <name> [dir]");
             };
-            let cwd = std::env::current_dir()?;
+            let target_dir = match sub.get(2) {
+                Some(d) => PathBuf::from(d),
+                None => std::env::current_dir()?,
+            };
+            if dry_run {
+                output::print_json(
+                    &json!({
+                        "command": "cf auth activate",
+                        "profile": name,
+                        "directory": target_dir.display().to_string(),
+                    }),
+                    quiet,
+                );
+                return Ok(());
+            }
             let mut bindings = auth::read_directory_bindings();
-            bindings.insert(cwd.to_string_lossy().to_string(), name.clone());
+            bindings.insert(target_dir.to_string_lossy().to_string(), name.clone());
             auth::write_directory_bindings(&bindings)?;
             output::print_success(
-                &format!("Activated profile '{name}' for {}", cwd.display()),
+                &format!("Activated profile '{name}' for {}", target_dir.display()),
                 quiet,
             );
             Ok(())
         }
         "deactivate" => {
-            let cwd = std::env::current_dir()?;
-            let key = cwd.to_string_lossy().to_string();
+            let target_dir = match sub.get(1) {
+                Some(d) => PathBuf::from(d),
+                None => std::env::current_dir()?,
+            };
+            if dry_run {
+                output::print_json(
+                    &json!({
+                        "command": "cf auth deactivate",
+                        "directory": target_dir.display().to_string(),
+                    }),
+                    quiet,
+                );
+                return Ok(());
+            }
+            let key = target_dir.to_string_lossy().to_string();
             let mut bindings = auth::read_directory_bindings();
             if bindings.remove(&key).is_some() {
                 auth::write_directory_bindings(&bindings)?;
                 output::print_success(
-                    &format!("Deactivated profile binding for {}", cwd.display()),
+                    &format!("Deactivated profile binding for {}", target_dir.display()),
                     quiet,
                 );
             } else {
@@ -174,13 +270,17 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
             Ok(())
         }
         "scopes" => {
+            if dry_run {
+                output::print_json(&json!({ "command": "cf auth scopes" }), quiet);
+                return Ok(());
+            }
             if std::env::var("CLOUDFLARE_API_TOKEN").is_ok() {
                 output::print_warn("CLOUDFLARE_API_TOKEN is set; its own permissions apply rather than OAuth scopes.");
                 return Ok(());
             }
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let profile = auth::resolve_profile_name(parsed.global.profile.as_deref(), &cwd);
-            let Some(creds) = auth::read_credentials(&profile) else {
+            let Some(creds) = auth::load_credentials(&profile) else {
                 output::print_info("Not logged in. Run `cf auth login` to authenticate.", quiet);
                 return Ok(());
             };
@@ -209,8 +309,8 @@ Commands
   cf auth list         List saved authentication profiles
   cf auth create       Create and authenticate a named profile
   cf auth delete       Delete a named profile
-  cf auth activate     Bind a profile to the current directory
-  cf auth deactivate   Remove the profile binding for the current directory
+  cf auth activate     Bind a profile to a directory
+  cf auth deactivate   Remove the profile binding for a directory
   cf auth scopes       Show granted OAuth scopes"
     );
 }

@@ -1,7 +1,8 @@
 use crate::api::{ApiResponse, CloudflareClient, DEFAULT_API_BASE_URL};
 use crate::auth;
+use crate::local;
 use crate::output;
-use crate::parser::{coerce_value, parse_args, parse_json_arg, ParsedArgs};
+use crate::parser::{coerce_value, insert_nested_json, parse_args, parse_json_arg, ParsedArgs};
 use crate::registry::{schemas, CommandMeta, OptionMeta, SchemaEntry};
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
@@ -82,6 +83,14 @@ pub fn execute_generated_command(
 
     // 2. Build query parameters and request body.
     let (query_params, body_value) = build_query_and_body(cmd, schema, &parsed, &placeholders)?;
+
+    // 2b. Validate --persist-to requires --local, and route --local to local simulation.
+    if parsed.global.persist_to.is_some() && !parsed.global.local {
+        bail!("--persist-to is only valid when used with --local.");
+    }
+    if parsed.global.local && !dry_run {
+        return local::execute_local_command(cmd, &parsed, cmd_positionals, body_value.as_ref());
+    }
 
     // 3. Handle --dry-run without making any API call.
     if dry_run {
@@ -307,7 +316,7 @@ fn build_query_and_body(
             } else {
                 coerce_value(&values[0], expected_type, canonical_flag)?
             };
-            body_map.insert(field_key, val);
+            insert_nested_json(&mut body_map, &field_key, val);
         } else {
             // GET/DELETE fallback: send as snake_case query param
             let api_key = canonical_flag.replace('-', "_");

@@ -12,6 +12,8 @@ pub struct GlobalFlags {
     pub account_id: Option<String>,
     pub profile: Option<String>,
     pub mode: Option<String>,
+    pub local: bool,
+    pub persist_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +193,8 @@ fn apply_long_flag(parsed: &mut ParsedArgs, key: &str, val: Option<String>) {
         }
         "profile" => parsed.global.profile = val,
         "mode" => parsed.global.mode = val,
+        "local" => parsed.global.local = val.as_deref() != Some("false"),
+        "persist-to" => parsed.global.persist_to = val,
         other => {
             parsed
                 .flags
@@ -246,5 +250,27 @@ pub fn coerce_value(raw: &str, expected_type: &str, flag_name: &str) -> Result<V
             }
             Ok(Value::String(raw.to_string()))
         }
+    }
+}
+
+/// Insert a value into a nested JSON object using dot-separated path segments (e.g. `a.b.c`).
+pub fn insert_nested_json(root: &mut serde_json::Map<String, Value>, dot_path: &str, value: Value) {
+    let parts: Vec<&str> = dot_path.split('.').collect();
+    if parts.len() == 1 {
+        root.insert(dot_path.to_string(), value);
+        return;
+    }
+    let mut current = root;
+    for &seg in &parts[..parts.len() - 1] {
+        let entry = current
+            .entry(seg.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        current = entry.as_object_mut().expect("just ensured object");
+    }
+    if let Some(&last) = parts.last() {
+        current.insert(last.to_string(), value);
     }
 }

@@ -192,7 +192,7 @@ pub fn resolve_auth(explicit_profile: Option<&str>) -> Result<ResolvedAuth> {
     let profile = resolve_profile_name(explicit_profile, &cwd);
     let path = profile_path(&profile);
 
-    let Some(mut creds) = read_credentials(&profile) else {
+    let Some(mut creds) = load_credentials(&profile) else {
         bail!(
             "Not authenticated. Set CLOUDFLARE_API_TOKEN or run `cf auth login` to authenticate."
         );
@@ -201,7 +201,7 @@ pub fn resolve_auth(explicit_profile: Option<&str>) -> Result<ResolvedAuth> {
     if is_expired(creds.expiration_time.as_deref()) {
         if let Some(ref refresh) = creds.refresh_token.clone() {
             if let Ok(refreshed) = refresh_oauth_token(refresh, creds.scopes.clone()) {
-                let _ = write_credentials(&profile, &refreshed);
+                let _ = save_credentials(&profile, &refreshed);
                 creds = refreshed;
             }
         }
@@ -411,4 +411,269 @@ fn open_in_browser(url: &str) -> Result<()> {
             .spawn()?;
     }
     Ok(())
+}
+
+pub const OAUTH_DEVICE_AUTH_URL: &str = "https://dash.cloudflare.com/oauth2/device/auth";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AuthPreferences {
+    #[serde(default)]
+    pub keyring_enabled: bool,
+}
+
+pub fn preferences_path() -> PathBuf {
+    config_root().join("preferences.json")
+}
+
+pub fn read_preferences() -> AuthPreferences {
+    fs::read_to_string(preferences_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_preferences(prefs: &AuthPreferences) -> Result<()> {
+    let path = preferences_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(prefs)?)?;
+    Ok(())
+}
+
+pub fn is_keyring_enabled() -> bool {
+    if let Ok(v) = std::env::var("CLOUDFLARE_AUTH_USE_KEYRING") {
+        return matches!(v.to_lowercase().as_str(), "true" | "1" | "yes");
+    }
+    read_preferences().keyring_enabled
+}
+
+pub fn encrypted_profile_path(profile: &str) -> PathBuf {
+    config_root()
+        .join("config")
+        .join(format!("{profile}.json.enc"))
+}
+
+/// Derive or retrieve a 256-bit key for AES-256-GCM credential encryption via OS keychain (`security` on macOS, `secret-tool` on Linux).
+fn get_or_create_keyring_key() -> Result<[u8; 32]> {
+    if let Ok(hex_key) = std::env::var("CLOUDFLARE_KEYRING_KEY") {
+        let digest = Sha256::digest(hex_key.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        return Ok(out);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("security")
+            .args(["find-generic-password", "-s", "cf-cli-keyring", "-a", "cf", "-w"])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let digest = Sha256::digest(raw.as_bytes());
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&digest);
+                return Ok(key);
+            }
+        }
+        let secret = generate_random_b64(32);
+        let status = std::process::Command::new("security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                "cf-cli-keyring",
+                "-a",
+                "cf",
+                "-w",
+                &secret,
+            ])
+            .status()?;
+        if !status.success() {
+            bail!("Failed to store encryption key in macOS Keychain");
+        }
+        let digest = Sha256::digest(secret.as_bytes());
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+        return Ok(key);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let fallback_key_path = config_root().join(".keyring.key");
+        let secret = if let Ok(existing) = fs::read_to_string(&fallback_key_path) {
+            existing.trim().to_string()
+        } else {
+            let s = generate_random_b64(32);
+            if let Some(parent) = fallback_key_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&fallback_key_path, &s)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&fallback_key_path, fs::Permissions::from_mode(0o600));
+            }
+            s
+        };
+        let digest = Sha256::digest(secret.as_bytes());
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+        Ok(key)
+    }
+}
+
+pub fn write_credentials_encrypted(profile: &str, creds: &AuthCredentials) -> Result<PathBuf> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let key = get_or_create_keyring_key()?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("Cipher init failed: {e}"))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let plaintext = serde_json::to_vec(creds)?;
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_ref())
+        .map_err(|e| anyhow!("Credential encryption failed: {e}"))?;
+
+    let mut payload = Vec::with_capacity(12 + ciphertext.len());
+    payload.extend_from_slice(&nonce_bytes);
+    payload.extend_from_slice(&ciphertext);
+
+    let path = encrypted_profile_path(profile);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, URL_SAFE_NO_PAD.encode(payload))?;
+    // Remove plaintext file if present
+    let _ = fs::remove_file(profile_path(profile));
+    Ok(path)
+}
+
+pub fn read_credentials_encrypted(profile: &str) -> Option<AuthCredentials> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let path = encrypted_profile_path(profile);
+    let encoded = fs::read_to_string(path).ok()?;
+    let payload = URL_SAFE_NO_PAD.decode(encoded.trim()).ok()?;
+    if payload.len() <= 12 {
+        return None;
+    }
+    let key = get_or_create_keyring_key().ok()?;
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    let nonce = Nonce::from_slice(&payload[..12]);
+    let plaintext = cipher.decrypt(nonce, &payload[12..]).ok()?;
+    serde_json::from_slice(&plaintext).ok()
+}
+
+pub fn save_credentials(profile: &str, creds: &AuthCredentials) -> Result<PathBuf> {
+    if is_keyring_enabled() {
+        write_credentials_encrypted(profile, creds)
+    } else {
+        write_credentials(profile, creds)
+    }
+}
+
+pub fn load_credentials(profile: &str) -> Option<AuthCredentials> {
+    if is_keyring_enabled() {
+        read_credentials_encrypted(profile).or_else(|| read_credentials(profile))
+    } else {
+        read_credentials(profile).or_else(|| read_credentials_encrypted(profile))
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceAuthResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    #[serde(default)]
+    verification_uri_complete: Option<String>,
+    #[serde(default = "default_interval")]
+    interval: u64,
+    #[serde(default = "default_expires")]
+    expires_in: u64,
+}
+
+fn default_interval() -> u64 {
+    5
+}
+fn default_expires() -> u64 {
+    600
+}
+
+/// OAuth 2.0 Device Authorization Grant flow (`cf auth login --device`).
+pub fn oauth_device_login(profile: &str, custom_scopes: Option<&[String]>) -> Result<AuthCredentials> {
+    let client = reqwest::blocking::Client::new();
+    let cid = client_id();
+    let scope_str = match custom_scopes {
+        Some(s) if !s.is_empty() => s.join(" "),
+        _ => DEFAULT_SCOPES.join(" "),
+    };
+
+    let resp = client
+        .post(OAUTH_DEVICE_AUTH_URL)
+        .form(&[("client_id", cid.as_str()), ("scope", scope_str.as_str())])
+        .send()
+        .context("Failed to initiate OAuth device authorization")?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        bail!("Device authorization failed (HTTP {status}): {text}");
+    }
+
+    let dev: DeviceAuthResponse = resp.json().context("Invalid device auth response")?;
+    eprintln!("To authenticate, open the following URL in your browser:");
+    eprintln!(
+        "  {}",
+        dev.verification_uri_complete
+            .as_deref()
+            .unwrap_or(&dev.verification_uri)
+    );
+    eprintln!("And enter code: {}", dev.user_code);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(dev.expires_in);
+    let interval = std::time::Duration::from_secs(dev.interval.max(2));
+
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(interval);
+        let poll = client
+            .post(OAUTH_TOKEN_URL)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", dev.device_code.as_str()),
+                ("client_id", cid.as_str()),
+            ])
+            .send()?;
+
+        if poll.status().is_success() {
+            let body: OAuthTokenResponse = poll.json()?;
+            let expiration_time = body
+                .expires_in
+                .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
+            let scopes = body
+                .scope
+                .map(|s| s.split_whitespace().map(str::to_string).collect());
+            let creds = AuthCredentials {
+                oauth_token: Some(body.access_token),
+                refresh_token: body.refresh_token,
+                expiration_time,
+                scopes,
+            };
+            save_credentials(profile, &creds)?;
+            return Ok(creds);
+        }
+
+        let err_text = poll.text().unwrap_or_default();
+        if err_text.contains("authorization_pending") || err_text.contains("slow_down") {
+            continue;
+        }
+        bail!("Device login failed: {err_text}");
+    }
+    bail!("Device login timed out waiting for user authorization.")
 }

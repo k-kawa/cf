@@ -36,6 +36,18 @@ Initialize a new Cloudflare Worker project with cloudflare.config.ts and src/ind
         .to_string();
 
     let today = Utc::now().format("%Y-%m-%d").to_string();
+    if parsed.get_bool("dry-run") {
+        output::print_json(
+            &json!({
+                "command": "cf init",
+                "directory": target_dir.display().to_string(),
+                "name": project_name,
+                "files": ["cloudflare.config.ts", "src/index.ts", ".gitignore"],
+            }),
+            quiet,
+        );
+        return Ok(());
+    }
     fs::create_dir_all(target_dir.join("src"))?;
 
     let config_ts = format!(

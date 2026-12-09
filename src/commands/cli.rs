@@ -41,6 +41,10 @@ Commands
             Ok(())
         }
         "telemetry" => {
+            if parsed.global.help {
+                println!("cf cli telemetry <status|enable|disable>\n\nManage cf CLI telemetry settings.");
+                return Ok(());
+            }
             let action = sub.get(1).map(String::as_str).unwrap_or("status");
             match action {
                 "status" => {

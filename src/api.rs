@@ -110,6 +110,42 @@ impl CloudflareClient {
         parse_response(resp)
     }
 
+    pub fn request_multipart(
+        &self,
+        method: &str,
+        api_path: &str,
+        query: &[(String, String)],
+        form: reqwest::blocking::multipart::Form,
+    ) -> Result<ApiResponse> {
+        let http_method: Method = method
+            .parse()
+            .with_context(|| format!("Invalid HTTP method: {method}"))?;
+        let url = self.build_url(api_path, query)?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", self.token))
+                .context("Invalid auth token header")?,
+        );
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(&format!("cf-rs/{}", env!("CARGO_PKG_VERSION")))
+                .unwrap_or_else(|_| HeaderValue::from_static("cf-rs/1.0.0")),
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+
+        let resp = self
+            .http
+            .request(http_method, url.clone())
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .with_context(|| format!("Multipart request failed: {method} {url}"))?;
+
+        parse_response(resp)
+    }
+
     pub fn get_json(&self, api_path: &str, query: &[(String, String)]) -> Result<Value> {
         match self.request("GET", api_path, query, None)? {
             ApiResponse::Json(v) => Ok(v),
@@ -129,6 +165,15 @@ impl CloudflareClient {
         if let Ok(id) = std::env::var("CLOUDFLARE_ACCOUNT_ID") {
             if !id.trim().is_empty() {
                 return Ok(id.trim().to_string());
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Ok(Some(cfg)) = crate::config::load_project_config(&cwd, None) {
+                if let Some(id) = cfg.account_id {
+                    if !id.is_empty() {
+                        return Ok(id);
+                    }
+                }
             }
         }
 

@@ -1,7 +1,9 @@
 mod api;
 mod auth;
 mod commands;
+mod config;
 mod executor;
+mod local;
 mod output;
 mod parser;
 mod registry;
@@ -33,7 +35,7 @@ fn run(raw_args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    // 1. Built-in (hand-written) commands
+    // 1. Built-in (hand-written) commands (all 51 official cf hand-written commands)
     if commands::try_handle_builtin(&parsed)? {
         return Ok(());
     }
@@ -74,12 +76,29 @@ mod tests {
     fn registry_loads_all_commands_and_schemas() {
         let reg = registry::registry();
         assert!(reg.generated.len() > 3000, "expected >3000 generated commands");
-        assert!(reg.hand_written.len() >= 50, "expected >=50 hand-written commands");
+        assert_eq!(reg.hand_written.len(), 51, "expected all 51 hand-written commands");
 
         let schemas = registry::schemas();
         assert!(schemas.schemas.contains_key("dns records create"));
         assert!(schemas.schemas.contains_key("zones list"));
         assert!(schemas.schemas.contains_key("kv namespaces create"));
+    }
+
+    #[test]
+    fn all_51_hand_written_commands_are_dispatched_by_builtin_handler() {
+        let reg = registry::registry();
+        for cmd in &reg.hand_written {
+            let mut raw = cmd.full_path.clone();
+            raw.push("--help".to_string());
+            let parsed = parser::parse_args(&raw, &[]).unwrap();
+            let handled = commands::try_handle_builtin(&parsed)
+                .unwrap_or_else(|e| panic!("Built-in command '{}' failed on --help: {e}", cmd.command));
+            assert!(
+                handled,
+                "Hand-written command '{}' was NOT handled by try_handle_builtin",
+                cmd.command
+            );
+        }
     }
 
     #[test]
@@ -104,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_handles_global_and_command_flags() {
+    fn parse_args_handles_global_local_and_nested_flags() {
         let raw: Vec<String> = vec![
             "dns",
             "records",
@@ -114,6 +133,9 @@ mod tests {
             "--type",
             "A",
             "--dry-run",
+            "--local",
+            "--persist-to",
+            "/tmp/cf-state",
             "--per-page=50",
         ]
         .into_iter()
@@ -122,9 +144,48 @@ mod tests {
         let parsed = parser::parse_args(&raw, &[]).unwrap();
         assert_eq!(parsed.positionals, vec!["dns", "records", "list"]);
         assert_eq!(parsed.global.zone.as_deref(), Some("example.com"));
+        assert!(parsed.global.local);
+        assert_eq!(parsed.global.persist_to.as_deref(), Some("/tmp/cf-state"));
         assert_eq!(parsed.get_str("type"), Some("A"));
         assert_eq!(parsed.get_str("per-page"), Some("50"));
         assert!(parsed.get_bool("dry-run"));
+
+        let mut root = serde_json::Map::new();
+        parser::insert_nested_json(&mut root, "settings.ssl.mode", serde_json::json!("strict"));
+        assert_eq!(root["settings"]["ssl"]["mode"], serde_json::json!("strict"));
+    }
+
+    #[test]
+    fn config_parses_ts_and_migrates_wrangler_toml() {
+        let ts = r#"
+import { defineConfig } from "cf/config";
+// comment
+export default defineConfig({
+  name: "my-app",
+  main: "./src/index.ts",
+  compatibilityDate: "2026-12-09",
+  vars: { ENV: "prod" },
+});
+"#;
+        let val = config::parse_ts_config(ts).expect("TS config should parse");
+        assert_eq!(val["name"], "my-app");
+        assert_eq!(val["vars"]["ENV"], "prod");
+
+        let mut cfg = config::ProjectConfig::default();
+        cfg.name = Some("demo".into());
+        cfg.vars.insert("API_URL".into(), serde_json::json!("https://example.com"));
+        cfg.kv_namespaces.push(config::KvBinding {
+            binding: "MY_KV".into(),
+            id: Some("kv123".into()),
+            preview_id: None,
+        });
+        let dts = commands::workers::generate_env_dts(&cfg);
+        assert!(dts.contains("API_URL: string;"));
+        assert!(dts.contains("MY_KV: KVNamespace;"));
+
+        let ts_out = commands::migrate::render_cloudflare_config_ts(&cfg);
+        assert!(ts_out.contains("defineConfig"));
+        assert!(ts_out.contains("name: \"demo\""));
     }
 
     #[test]

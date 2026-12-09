@@ -11,7 +11,7 @@ Compiles to a single native binary with instant startup, full coverage of Cloudf
 Cloudflare's official `cf` v1.0 CLI requires Node.js (`>=22.23`) and ships dozens of megabytes of JavaScript dependencies. This project reimplements `cf` in 100% Rust with `rustls` so you get:
 
 - **Zero runtime dependencies** — No Node.js, no npm, no system OpenSSL required.
-- **Full API coverage (3,035+ commands)** — Embeds Cloudflare `cf` v1.0 OpenAPI command definitions and schemas (~700 KB gzipped) directly inside the binary.
+- **Full API & built-in command coverage (3,035+ OpenAPI + all 51 hand-written commands)** — Embeds Cloudflare `cf` v1.0 OpenAPI command definitions and schemas (~700 KB gzipped) plus native Rust implementations of `auth`, `build`, `deploy`, `dev`, `init`, `migrate`, `workers`, `pages`, `previews`, `d1 migrations`, `ai run`, `access`, `tunnels`, `containers`, `registrar`, `cli`, `schema`, `docs`, `complete`, `tools`, and `--local` KV/R2/D1 resource simulation.
 - **Drop-in credential compatibility** — Works seamlessly with `CLOUDFLARE_API_TOKEN` as well as existing `~/.config/cloudflare` OAuth profiles and directory bindings.
 - **Built for humans & AI coding agents** — Pretty-printed JSON on `stdout` (clean JSON when piped), logs/prompts/errors on `stderr`, built-in command search (`cf cli search`), schema inspection (`cf schema`), and `--dry-run` on API operations.
 
@@ -25,16 +25,16 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 
 | Platform | Architecture | Archive |
 | --- | --- | --- |
-| macOS | Apple Silicon (`arm64`) | `cf-v1.0.0-aarch64-apple-darwin.tar.gz` |
-| macOS | Intel (`x86_64`) | `cf-v1.0.0-x86_64-apple-darwin.tar.gz` |
-| Linux | `x86_64` | `cf-v1.0.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux | `arm64` | `cf-v1.0.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows | `x86_64` | `cf-v1.0.0-x86_64-pc-windows-msvc.zip` |
+| macOS | Apple Silicon (`arm64`) | `cf-v1.1.0-aarch64-apple-darwin.tar.gz` |
+| macOS | Intel (`x86_64`) | `cf-v1.1.0-x86_64-apple-darwin.tar.gz` |
+| Linux | `x86_64` | `cf-v1.1.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux | `arm64` | `cf-v1.1.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows | `x86_64` | `cf-v1.1.0-x86_64-pc-windows-msvc.zip` |
 
 Example (macOS Apple Silicon):
 
 ```bash
-curl -fsSL https://github.com/k-kawa/cf/releases/latest/download/cf-v1.0.0-aarch64-apple-darwin.tar.gz | tar -xz -C /usr/local/bin cf
+curl -fsSL https://github.com/k-kawa/cf/releases/latest/download/cf-v1.1.0-aarch64-apple-darwin.tar.gz | tar -xz -C /usr/local/bin cf
 ```
 
 ### From Source
