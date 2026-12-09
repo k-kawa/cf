@@ -31,8 +31,11 @@ impl CloudflareClient {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string());
 
-        let http = Client::builder()
-            .timeout(Duration::from_secs(60))
+        let mut builder = Client::builder().timeout(Duration::from_secs(60));
+        if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .context("Failed to initialize HTTP client")?;
 

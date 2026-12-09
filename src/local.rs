@@ -113,6 +113,12 @@ pub fn execute_local_command(
             let raw = fs::read_to_string(&file)
                 .with_context(|| format!("Local KV key '{key}' not found in namespace '{ns}'"))?;
             let rec: KvRecord = serde_json::from_str(&raw)?;
+            if let Some(exp) = rec.expiration {
+                if exp <= Utc::now().timestamp() {
+                    let _ = fs::remove_file(&file);
+                    bail!("Local KV key '{key}' in namespace '{ns}' has expired");
+                }
+            }
             if !quiet {
                 print!("{}", rec.value);
             }
@@ -260,6 +266,23 @@ pub fn execute_local_command(
             Ok(())
         }
         "r2 objects delete" => {
+            if let Some(Value::Array(keys)) = body {
+                let bucket = positionals
+                    .first()
+                    .map(String::as_str)
+                    .or_else(|| parsed.get_str("bucket-name"))
+                    .ok_or_else(|| anyhow::anyhow!("bucket-name is required"))?;
+                let mut deleted = Vec::new();
+                for k in keys {
+                    if let Some(ks) = k.as_str() {
+                        let _ = fs::remove_file(r2_data_path(&root, bucket, ks));
+                        let _ = fs::remove_file(r2_meta_path(&root, bucket, ks));
+                        deleted.push(ks.to_string());
+                    }
+                }
+                output::print_json(&json!({ "deleted": deleted }), quiet);
+                return Ok(());
+            }
             let (bucket, key) = two_args(positionals, parsed, "bucket-name", "object-key")?;
             let _ = fs::remove_file(r2_data_path(&root, &bucket, &key));
             let _ = fs::remove_file(r2_meta_path(&root, &bucket, &key));

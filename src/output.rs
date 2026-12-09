@@ -15,9 +15,6 @@ pub fn is_quiet(flag_quiet: bool) -> bool {
 }
 
 pub fn print_json<T: Serialize>(value: &T, quiet: bool) {
-    if quiet {
-        return;
-    }
     match serde_json::to_value(value) {
         Ok(v) => print_json_value(&v, quiet, None),
         Err(e) => print_error(&format!("Failed to serialize output: {e}")),
@@ -25,9 +22,6 @@ pub fn print_json<T: Serialize>(value: &T, quiet: bool) {
 }
 
 pub fn print_json_value(value: &Value, quiet: bool, success_label: Option<&str>) {
-    if quiet {
-        return;
-    }
     let unwrapped = unwrap_list_envelope(value);
     if unwrapped.is_null() {
         if let Some(label) = success_label {

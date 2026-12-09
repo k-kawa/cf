@@ -28,6 +28,18 @@ Commands
                 println!("cf cli search <query> [--limit <n>]\n\nSearch across all 3,000+ Cloudflare CLI commands.");
                 return Ok(());
             }
+            if parsed.get_bool("dry-run") {
+                output::print_json(
+                    &json!({
+                        "command": "cf cli search",
+                        "dryRun": true,
+                        "executed": false,
+                        "validated": "arguments only",
+                    }),
+                    quiet,
+                );
+                return Ok(());
+            }
             let query = sub[1..].join(" ");
             if query.trim().is_empty() {
                 bail!("Usage: cf cli search <query> [--limit <n>]");

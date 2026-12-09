@@ -7,6 +7,7 @@ mod local;
 mod output;
 mod parser;
 mod registry;
+mod ts_strip;
 
 use anyhow::Result;
 use std::process::ExitCode;
@@ -198,5 +199,154 @@ export default defineConfig({
 
         let err = serde_json::json!({"success": false, "errors": [{"code": 1000, "message": "Invalid token"}]});
         assert!(api::unwrap_cf_envelope(err).is_err());
+    }
+
+    #[test]
+    fn ts_strip_removes_types_and_preserves_valid_esm() {
+        let ts = r#"
+import type { ExportedHandler } from "@cloudflare/workers-types";
+
+export interface Env {
+  MY_KV: KVNamespace;
+}
+
+type Greeting = string;
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const msg: Greeting = "Hello" as const;
+    return new Response(msg);
+  },
+};
+"#;
+        let js = ts_strip::strip_typescript(ts);
+        assert!(!js.contains("import type"));
+        assert!(!js.contains("interface Env"));
+        assert!(!js.contains("type Greeting"));
+        assert!(!js.contains(": Request"));
+        assert!(!js.contains(": Promise<Response>"));
+        assert!(!js.contains("as const"));
+        assert!(js.contains("async fetch(request, env) {"));
+        assert!(js.contains("const msg = \"Hello\";"));
+        assert!(js.contains("return new Response(msg);"));
+    }
+
+    #[test]
+    fn secrets_file_parser_handles_env_and_json() {
+        let dir = std::env::temp_dir().join("cf_rs_test_secrets");
+        let _ = std::fs::create_dir_all(&dir);
+
+        let env_file = dir.join(".dev.vars");
+        std::fs::write(&env_file, "# comment\nAPI_KEY=\"secret123\"\nexport DB_PASS=hunter2\n").unwrap();
+        let pairs = commands::workers::parse_secrets_file(&env_file).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("API_KEY".to_string(), "secret123".to_string()),
+                ("DB_PASS".to_string(), "hunter2".to_string()),
+            ]
+        );
+
+        let json_file = dir.join("secrets.json");
+        std::fs::write(&json_file, r#"{"TOKEN":"abc","NUM":42}"#).unwrap();
+        let jpairs = commands::workers::parse_secrets_file(&json_file).unwrap();
+        assert_eq!(jpairs.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enum_validation_rejects_invalid_option_value() {
+        let reg = registry::registry();
+        let pos: Vec<String> = vec!["kv".into(), "namespaces".into(), "create".into()];
+        let (cmd, _) = reg.resolve_generated(&pos).unwrap();
+        let raw: Vec<String> = vec![
+            "kv".into(),
+            "namespaces".into(),
+            "create".into(),
+            "--title".into(),
+            "my-kv".into(),
+            "--jurisdiction".into(),
+            "invalid-region".into(),
+            "--dry-run".into(),
+        ];
+        let err = executor::execute_generated_command(cmd, &raw, 3).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Invalid value 'invalid-region'"), "unexpected error: {msg}");
+        assert!(msg.contains("eu"), "expected choices in error: {msg}");
+    }
+
+    #[test]
+    fn mock_cloudflare_api_resolves_account_zone_and_retries() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        if let Err(e) = std::net::TcpStream::connect(addr) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+        }
+        let _ = listener.accept();
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let retry_hits_srv = Arc::clone(&retry_hits);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                assert!(req.contains("Authorization: Bearer test-token-123"));
+
+                let (status, body) = if first_line.starts_with("GET /accounts") {
+                    (
+                        "200 OK",
+                        r#"{"success":true,"result":[{"id":"acct_999","name":"My Acct"}],"result_info":{"count":1}}"#,
+                    )
+                } else if first_line.starts_with("GET /zones?name=example.com") {
+                    (
+                        "200 OK",
+                        r#"{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","name":"example.com"}],"result_info":{"count":1}}"#,
+                    )
+                } else if first_line.starts_with("GET /retry-test") {
+                    let c = retry_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if c == 0 {
+                        ("503 Service Unavailable", r#"{"success":false,"errors":[{"message":"try again"}]}"#)
+                    } else {
+                        ("200 OK", r#"{"success":true,"result":{"ok":true}}"#)
+                    }
+                } else {
+                    ("404 Not Found", r#"{"success":false,"errors":[{"message":"not found"}]}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // SAFETY: test-only env mutation; no parallel tests rely on CLOUDFLARE_API_BASE_URL
+        std::env::set_var("CLOUDFLARE_API_BASE_URL", format!("http://{addr}"));
+        let client = api::CloudflareClient::new("test-token-123".to_string()).unwrap();
+
+        assert_eq!(client.resolve_account_id(None).unwrap(), "acct_999");
+        assert_eq!(
+            client.resolve_zone_id(Some("example.com")).unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        let retried = client.get_json("/retry-test", &[]).unwrap();
+        assert_eq!(retried["ok"], serde_json::json!(true));
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+
+        std::env::remove_var("CLOUDFLARE_API_BASE_URL");
+        let _ = handle.join();
     }
 }

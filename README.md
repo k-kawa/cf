@@ -25,16 +25,16 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 
 | Platform | Architecture | Archive |
 | --- | --- | --- |
-| macOS | Apple Silicon (`arm64`) | `cf-v1.1.0-aarch64-apple-darwin.tar.gz` |
-| macOS | Intel (`x86_64`) | `cf-v1.1.0-x86_64-apple-darwin.tar.gz` |
-| Linux | `x86_64` | `cf-v1.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux | `arm64` | `cf-v1.1.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows | `x86_64` | `cf-v1.1.0-x86_64-pc-windows-msvc.zip` |
+| macOS | Apple Silicon (`arm64`) | `cf-v1.2.0-aarch64-apple-darwin.tar.gz` |
+| macOS | Intel (`x86_64`) | `cf-v1.2.0-x86_64-apple-darwin.tar.gz` |
+| Linux | `x86_64` | `cf-v1.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux | `arm64` | `cf-v1.2.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows | `x86_64` | `cf-v1.2.0-x86_64-pc-windows-msvc.zip` |
 
 Example (macOS Apple Silicon):
 
 ```bash
-curl -fsSL https://github.com/k-kawa/cf/releases/latest/download/cf-v1.1.0-aarch64-apple-darwin.tar.gz | tar -xz -C /usr/local/bin cf
+curl -fsSL https://github.com/k-kawa/cf/releases/latest/download/cf-v1.2.0-aarch64-apple-darwin.tar.gz | tar -xz -C /usr/local/bin cf
 ```
 
 ### From Source

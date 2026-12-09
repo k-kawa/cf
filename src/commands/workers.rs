@@ -3,6 +3,7 @@ use crate::auth;
 use crate::config::{load_project_config, ProjectConfig};
 use crate::output;
 use crate::parser::ParsedArgs;
+use crate::ts_strip;
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::multipart::{Form, Part};
 use serde_json::{json, Value};
@@ -52,8 +53,8 @@ pub fn handle_build(parsed: &ParsedArgs) -> Result<()> {
     fs::create_dir_all(&out_dir)?;
 
     let out_entry_name = "index.mjs";
-    let source = fs::read_to_string(&entry_path)?;
-    fs::write(out_dir.join(out_entry_name), &source)?;
+    let bundled_js = ts_strip::bundle_esm(&entry_path)?;
+    fs::write(out_dir.join(out_entry_name), &bundled_js)?;
 
     let manifest = json!({
         "version": 1,
@@ -253,8 +254,9 @@ pub fn handle_dev(parsed: &ParsedArgs) -> Result<()> {
         let mut writer = &stream;
         if file_path.is_file() {
             if let Ok(bytes) = fs::read(&file_path) {
+                let ctype = guess_content_type(&file_path);
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     bytes.len()
                 );
                 let _ = writer.write_all(header.as_bytes());
@@ -546,6 +548,16 @@ fn build_worker_metadata(cfg: &ProjectConfig, parsed: &ParsedArgs) -> Result<Val
             "bucket_name": r2.bucket_name,
         }));
     }
+    if let Some(secrets_path) = parsed.get_str("secrets-file") {
+        let secrets = parse_secrets_file(Path::new(secrets_path))?;
+        for (k, v) in secrets {
+            bindings.push(json!({
+                "type": "secret_text",
+                "name": k,
+                "text": v,
+            }));
+        }
+    }
 
     let mut annotations = serde_json::Map::new();
     if let Some(tag) = parsed.get_str("tag") {
@@ -596,4 +608,58 @@ pub fn generate_env_dts(cfg: &ProjectConfig) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+/// Parse a `.dev.vars` / `.env` or `.json` secrets file into key/value pairs.
+pub fn parse_secrets_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read secrets file {}", path.display()))?;
+    let trimmed = content.trim();
+    if trimmed.starts_with('{') {
+        let map: serde_json::Map<String, Value> = serde_json::from_str(trimmed)
+            .with_context(|| format!("Invalid JSON in secrets file {}", path.display()))?;
+        return Ok(map
+            .into_iter()
+            .map(|(k, v)| {
+                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                (k, s)
+            })
+            .collect());
+    }
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let l = l.strip_prefix("export ").unwrap_or(l);
+        if let Some((k, v)) = l.split_once('=') {
+            let key = k.trim().to_string();
+            let val = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            if !key.is_empty() {
+                out.push((key, val));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }

@@ -92,68 +92,70 @@ pub fn execute_generated_command(
         return local::execute_local_command(cmd, &parsed, cmd_positionals, body_value.as_ref());
     }
 
-    // 3. Handle --dry-run without making any API call.
+    // 3. Handle --dry-run without making any API call (matching official cf dry-run JSON schema).
     if dry_run {
         let mut resolved_path = api_path_template.to_string();
         let mut path_param_map = BTreeMap::new();
         for ph in &placeholders {
             let kebab = ph.replace('_', "-");
-            let val = if ph == "account_id" {
-                parsed
+            if ph == "account_id" {
+                let val = parsed
                     .global
                     .account_id
                     .clone()
                     .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
-                    .unwrap_or_else(|| "<account_id>".to_string())
+                    .unwrap_or_else(|| "<account-id>".to_string());
+                resolved_path = resolved_path.replace("{account_id}", &val);
             } else if ph == "zone_id" {
-                parsed
+                let val = parsed
                     .global
                     .zone
                     .clone()
                     .or_else(|| std::env::var("CLOUDFLARE_ZONE_ID").ok())
-                    .unwrap_or_else(|| "<zone>".to_string())
+                    .unwrap_or_else(|| "<zone>".to_string());
+                resolved_path = resolved_path.replace("{zone_id}", &val);
+                path_param_map.insert(kebab, val);
             } else {
-                arg_values
+                let val = arg_values
                     .get(ph)
                     .or_else(|| arg_values.get(&kebab))
                     .cloned()
-                    .unwrap_or_else(|| format!("<{kebab}>"))
-            };
-            resolved_path = resolved_path.replace(&format!("{{{ph}}}"), &val);
-            path_param_map.insert(kebab, val);
+                    .unwrap_or_else(|| format!("<{kebab}>"));
+                resolved_path = resolved_path.replace(&format!("{{{ph}}}"), &val);
+                path_param_map.insert(kebab, val);
+            }
         }
 
         let base_url = std::env::var("CLOUDFLARE_API_BASE_URL")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string());
-        let mut url_str = format!(
+        let url_str = format!(
             "{}/{}",
             base_url.trim_end_matches('/'),
             resolved_path.trim_start_matches('/')
         );
-        if !query_params.is_empty() {
-            let mut url = url::Url::parse(&url_str)?;
-            {
-                let mut pairs = url.query_pairs_mut();
-                for (k, v) in &query_params {
-                    pairs.append_pair(k, v);
-                }
-            }
-            url_str = url.to_string();
-        }
 
         let mut dry_obj = Map::new();
         dry_obj.insert("command".into(), json!(cmd.command));
         dry_obj.insert("method".into(), json!(method));
         dry_obj.insert("url".into(), json!(url_str));
-        if !path_param_map.is_empty() {
-            dry_obj.insert("pathParams".into(), json!(path_param_map));
+        dry_obj.insert("pathParams".into(), json!(path_param_map));
+
+        let has_schema_query = schema.map(|s| !s.query_params.is_empty()).unwrap_or(false);
+        if has_schema_query || !query_params.is_empty() {
+            let mut qmap = Map::new();
+            for (k, v) in &query_params {
+                let qtype = schema
+                    .and_then(|s| s.query_params.iter().find(|qp| qp.name == *k))
+                    .map(|qp| qp.param_type.as_str())
+                    .unwrap_or("string");
+                let typed_val = coerce_value(v, qtype, k).unwrap_or_else(|_| Value::String(v.clone()));
+                qmap.insert(k.clone(), typed_val);
+            }
+            dry_obj.insert("query".into(), Value::Object(qmap));
         }
-        if !query_params.is_empty() {
-            let qmap: BTreeMap<_, _> = query_params.iter().cloned().collect();
-            dry_obj.insert("query".into(), json!(qmap));
-        }
+
         if let Some(ref body) = body_value {
             dry_obj.insert("bodyKind".into(), json!("json"));
             dry_obj.insert("body".into(), body.clone());
@@ -288,6 +290,24 @@ fn build_query_and_body(
             .get(flag.as_str())
             .map(|o| o.name.as_str())
             .unwrap_or(flag.as_str());
+
+        // Validate enum choices when defined on option metadata
+        if let Some(meta) = opt_meta.get(canonical_flag) {
+            if let Some(ref choices) = meta.enum_values {
+                let allowed: Vec<String> = choices
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                    .collect();
+                for v in values {
+                    if !allowed.iter().any(|a| a == v) {
+                        bail!(
+                            "Invalid value '{v}' for --{canonical_flag}. Allowed values: {}",
+                            allowed.join(", ")
+                        );
+                    }
+                }
+            }
+        }
 
         if let Some(api_query_name) = query_name_map.get(canonical_flag) {
             for v in values {

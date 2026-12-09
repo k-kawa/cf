@@ -145,17 +145,22 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
             Ok(())
         }
         "list" => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let active = auth::resolve_profile_name(parsed.global.profile.as_deref(), &cwd);
-            let profiles = auth::list_profiles();
+            let bindings = auth::read_directory_bindings();
+            let mut profiles = auth::list_profiles();
+            if !profiles.iter().any(|p| p == "default") {
+                profiles.insert(0, "default".to_string());
+            }
             let items: Vec<Value> = profiles
                 .into_iter()
                 .map(|name| {
-                    let creds = auth::load_credentials(&name);
+                    let bound: Vec<String> = bindings
+                        .iter()
+                        .filter(|(_, p)| *p == &name)
+                        .map(|(dir, _)| dir.clone())
+                        .collect();
                     json!({
                         "name": name,
-                        "active": name == active,
-                        "expiresAt": creds.and_then(|c| c.expiration_time),
+                        "boundDirectories": bound,
                     })
                 })
                 .collect();
