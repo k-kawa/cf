@@ -290,11 +290,37 @@ pub fn handle(sub: &[String], parsed: &ParsedArgs) -> Result<()> {
                 return Ok(());
             };
             let mut scopes = creds.scopes.unwrap_or_default();
-            if let Some(filter) = parsed.get_str("filter").or_else(|| sub.get(1).map(String::as_str)) {
-                let f = filter.to_lowercase();
-                scopes.retain(|s| s.to_lowercase().contains(&f));
+            let product = sub.get(1).map(|s| s.to_lowercase());
+            let filter = parsed.get_str("filter").map(|s| s.to_lowercase());
+            let show_all = parsed.get_bool("all");
+
+            if let Some(ref f) = filter {
+                scopes.retain(|s| s.to_lowercase().contains(f));
             }
-            output::print_json(&scopes, quiet);
+            let grouped = group_scopes_by_category(&scopes);
+            if let Some(ref prod) = product {
+                let filtered: serde_json::Map<String, Value> = grouped
+                    .into_iter()
+                    .filter(|(cat, list)| {
+                        cat.to_lowercase().contains(prod)
+                            || list.iter().any(|s| s.to_lowercase().contains(prod))
+                    })
+                    .map(|(cat, list)| (cat, json!(list)))
+                    .collect();
+                output::print_json(&Value::Object(filtered), quiet);
+            } else if show_all || filter.is_some() {
+                let obj: serde_json::Map<String, Value> = grouped
+                    .into_iter()
+                    .map(|(cat, list)| (cat, json!(list)))
+                    .collect();
+                output::print_json(&Value::Object(obj), quiet);
+            } else {
+                let summary: Vec<Value> = grouped
+                    .into_iter()
+                    .map(|(cat, list)| json!({ "category": cat, "count": list.len(), "scopes": list }))
+                    .collect();
+                output::print_json(&summary, quiet);
+            }
             Ok(())
         }
         other => bail!("Unknown auth subcommand '{other}'. Run `cf auth --help`."),
@@ -318,4 +344,36 @@ Commands
   cf auth deactivate   Remove the profile binding for a directory
   cf auth scopes       Show granted OAuth scopes"
     );
+}
+
+fn group_scopes_by_category(scopes: &[String]) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for s in scopes {
+        let lower = s.to_lowercase();
+        let cat = if lower.starts_with("workers")
+            || lower.starts_with("d1")
+            || lower.starts_with("pages")
+            || lower.starts_with("queues")
+            || lower.starts_with("pipelines")
+            || lower.starts_with("containers")
+            || lower.starts_with("cloudchamber")
+            || lower.starts_with("secrets_store")
+        {
+            "Developer Platform"
+        } else if lower.starts_with("zone") || lower.starts_with("dns") || lower.starts_with("ssl") {
+            "DNS & Zones"
+        } else if lower.starts_with("ai") || lower.starts_with("vectorize") {
+            "AI & Machine Learning"
+        } else if lower.starts_with("account") || lower.starts_with("user") || lower.starts_with("billing") {
+            "Account & Billing"
+        } else if lower.starts_with("access") || lower.starts_with("zero_trust") || lower.starts_with("connectivity") {
+            "Cloudflare One / Zero Trust"
+        } else if lower.starts_with("stream") || lower.starts_with("images") {
+            "Media"
+        } else {
+            "Other"
+        };
+        map.entry(cat.to_string()).or_default().push(s.clone());
+    }
+    map
 }

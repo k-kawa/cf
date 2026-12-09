@@ -156,7 +156,13 @@ pub fn execute_generated_command(
             dry_obj.insert("query".into(), Value::Object(qmap));
         }
 
-        if let Some(ref body) = body_value {
+        if let Some(file_parts) = detect_multipart_files(&parsed) {
+            dry_obj.insert("bodyKind".into(), json!("multipart"));
+            dry_obj.insert("files".into(), json!(file_parts));
+            if let Some(ref body) = body_value {
+                dry_obj.insert("body".into(), body.clone());
+            }
+        } else if let Some(ref body) = body_value {
             dry_obj.insert("bodyKind".into(), json!("json"));
             dry_obj.insert("body".into(), body.clone());
         } else {
@@ -201,8 +207,34 @@ pub fn execute_generated_command(
         }
     }
 
-    // 6. Execute HTTP request.
-    let resp = client.request(method, &resolved_path, &query_params, body_value.as_ref())?;
+    // 6. Execute HTTP request (automatically using multipart/form-data when file upload flags are provided).
+    let resp = if let Some(file_parts) = detect_multipart_files(&parsed) {
+        let mut form = reqwest::blocking::multipart::Form::new();
+        for (field, file_path) in &file_parts {
+            let bytes = std::fs::read(file_path)?;
+            let fname = std::path::Path::new(file_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("upload.bin")
+                .to_string();
+            form = form.part(
+                field.clone(),
+                reqwest::blocking::multipart::Part::bytes(bytes).file_name(fname),
+            );
+        }
+        if let Some(Value::Object(map)) = &body_value {
+            for (k, v) in map {
+                if file_parts.iter().any(|(f, _)| f == k) {
+                    continue;
+                }
+                let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                form = form.text(k.clone(), text);
+            }
+        }
+        client.request_multipart(method, &resolved_path, &query_params, form)?
+    } else {
+        client.request(method, &resolved_path, &query_params, body_value.as_ref())?
+    };
     let success_label = match method {
         "DELETE" => Some("Deleted"),
         "POST" => Some("Created"),
@@ -382,4 +414,23 @@ fn urlencoding_segment(s: &str) -> String {
         }
     }
     out
+}
+
+/// Detect file upload flags (`--file @path`, `--file /existing/path`, `--upload @path`, `--image @path`)
+/// so generated API commands automatically use `multipart/form-data`.
+fn detect_multipart_files(parsed: &ParsedArgs) -> Option<Vec<(String, String)>> {
+    let mut parts = Vec::new();
+    for field in ["file", "upload", "image", "certificate"] {
+        if let Some(raw) = parsed.get_str(field) {
+            let candidate = raw.strip_prefix('@').unwrap_or(raw);
+            if !candidate.is_empty() && std::path::Path::new(candidate).is_file() {
+                parts.push((field.to_string(), candidate.to_string()));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
 }

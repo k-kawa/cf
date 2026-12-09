@@ -187,6 +187,25 @@ export default defineConfig({
         let ts_out = commands::migrate::render_cloudflare_config_ts(&cfg);
         assert!(ts_out.contains("defineConfig"));
         assert!(ts_out.contains("name: \"demo\""));
+
+        let mut envs = std::collections::BTreeMap::new();
+        envs.insert("production".to_string(), serde_json::json!({"name": "demo-prod"}));
+        let env_ts = commands::migrate::render_cloudflare_config_ts_with_envs(&cfg, &envs);
+        assert!(env_ts.contains("({ mode }) =>"));
+        assert!(env_ts.contains("mode === \"production\""));
+
+        assert_eq!(
+            commands::migrate::rewrite_wrangler_script("wrangler deploy && wrangler types"),
+            "cf deploy && cf workers types"
+        );
+
+        let dir = std::env::temp_dir().join("cf_rs_test_autoconfig");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"dependencies":{"hono":"^4.0.0"}}"#).unwrap();
+        let fw = commands::init::detect_framework(&dir);
+        assert_eq!(fw.name, "Hono");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -25,16 +25,16 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 
 | Platform | Architecture | Archive |
 | --- | --- | --- |
-| macOS | Apple Silicon (`arm64`) | `cf-v1.2.0-aarch64-apple-darwin.tar.gz` |
-| macOS | Intel (`x86_64`) | `cf-v1.2.0-x86_64-apple-darwin.tar.gz` |
-| Linux | `x86_64` | `cf-v1.2.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux | `arm64` | `cf-v1.2.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows | `x86_64` | `cf-v1.2.0-x86_64-pc-windows-msvc.zip` |
+| macOS | Apple Silicon (`arm64`) | `cf-v1.3.0-aarch64-apple-darwin.tar.gz` |
+| macOS | Intel (`x86_64`) | `cf-v1.3.0-x86_64-apple-darwin.tar.gz` |
+| Linux | `x86_64` | `cf-v1.3.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux | `arm64` | `cf-v1.3.0-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows | `x86_64` | `cf-v1.3.0-x86_64-pc-windows-msvc.zip` |
 
 Example (macOS Apple Silicon):
 
 ```bash
-curl -fsSL https://github.com/k-kawa/cf/releases/latest/download/cf-v1.2.0-aarch64-apple-darwin.tar.gz | tar -xz -C /usr/local/bin cf
+curl -fsSL https://github.com/k-kawa/cf/releases/latest/download/cf-v1.3.0-aarch64-apple-darwin.tar.gz | tar -xz -C /usr/local/bin cf
 ```
 
 ### From Source
@@ -199,6 +199,56 @@ Expired OAuth tokens are automatically refreshed using the stored `refresh_token
 | `CLOUDFLARE_API_BASE_URL` | Override API base URL (default: `https://api.cloudflare.com/client/v4`) |
 | `NO_COLOR` | Disable ANSI colors in output |
 | `CF_QUIET` | Set to `1` or `true` to suppress non-essential output |
+
+---
+
+## Compatibility Matrix (vs Official `cf` v1.0)
+
+Status legend: **✅ Compatible** (native Rust implementation) · **🟡 Partial** (core workflow works, some edge features in progress) · **❌ Unsupported** (requires Node.js/Miniflare runtime or Cloudflare-internal flow)
+
+### Generated OpenAPI Commands (3,035+ commands)
+
+| Category | Status | Notes |
+| --- | --- | --- |
+| All 3,035+ `cf <product> [group…] <op>` commands | ✅ | Embedded OpenAPI metadata & schemas; `--dry-run`, `--body <json\|@file>`, `--force`, enum validation, nested dot flags, `{account_id}` & `{zone_id}` auto-resolution |
+| JSON & text/binary API responses | ✅ | Envelope unwrapping, pretty JSON on stdout, logs/errors on stderr, `NO_COLOR`, `CF_QUIET` |
+| Generated commands requiring `multipart/form-data` | ✅ | Automatically switches to `multipart/form-data` when `--file`/`--upload`/`--image`/`--certificate` points to a local file |
+
+### Built-in (Hand-Written) Commands (51 commands)
+
+| Command | Status | Notes |
+| --- | --- | --- |
+| `cf auth login` | ✅ | OAuth 2.0 PKCE browser flow, `--device`, `--scopes`, `--use-keyring` (AES-256-GCM), `--dry-run` |
+| `cf auth logout` / `whoami` / `list` / `create` / `delete` / `activate` / `deactivate` | ✅ | Drop-in compatible with `~/.config/cloudflare/config/<profile>.json` & directory bindings |
+| `cf auth scopes` | ✅ | Product-category grouping summary, `[product]` lookup, `--all`, and `--filter` |
+| `cf cli search` / `cli telemetry status\|enable\|disable` | ✅ | Exact JSON parity on `--dry-run` & fast full-text command search |
+| `cf schema [command..]` / `cf schema --list` | ✅ | Exact JSON schema parity with official `cf` |
+| `cf docs search <query>` | ✅ | Live Cloudflare AI Docs Search API without login |
+| `cf complete [bash\|zsh\|fish]` | ✅ | Dynamic completion across all 3,000+ commands & flags |
+| `cf ai run <model>` | ✅ | Workers AI inference with `--prompt`, `--body`, `--dry-run` |
+| `cf d1 migrations list\|create\|apply` | ✅ | Tracks applied migrations in `d1_migrations` (`--table`, `--dir`, `--pattern`, `--local`) |
+| `cf build` | ✅ | Pure Rust TypeScript stripper & local ESM bundler → `.cloudflare/output/v1/` |
+| `cf deploy` | ✅ | Multipart upload to Workers Scripts API, `--prebuilt`, `--secrets-file`, `--tag`, `--message`, `--dispatch-namespace`, cron schedules |
+| `cf workers versions create` / `triggers deploy` / `check` / `types` | ✅ | Multipart version upload, cron trigger sync, config/entry validation, `.cloudflare/types/index.d.ts` generation |
+| `cf pages deploy` / `previews deploy` | ✅ | Asset walk, manifest hashing, multipart Direct Upload & preview alias deployment |
+| `cf migrate` | ✅ | Converts `wrangler.toml` / `wrangler.jsonc` (including `[env.*]` mode branches) → `cloudflare.config.ts` and migrates `package.json` scripts |
+| `cf init` / `cf init workers` | ✅ | Scaffolds new Worker projects (`cloudflare.config.ts`, `src/index.ts`, `tsconfig.json`, `package.json`) and autoconfigures existing Next.js/Astro/SvelteKit/Hono/Vite/static projects |
+| `cf dev` | 🟡 | Local HTTP dev server with static asset serving & MIME types; full `workerd` JS execution requires `workerd` runtime |
+| `cf access curl\|login\|token\|tcp\|ssh-config\|ssh-gen` | ✅ | Full `cloudflared` integration + `--dry-run` |
+| `cf tunnels diag\|login\|quick-start\|ready\|run\|tail` | ✅ | Full `cloudflared` integration + `--dry-run` |
+| `cf containers build\|push\|images list\|images delete\|ssh` | ✅ | Docker/OCI integration, Cloudflare Registry auth, API management + `--dry-run` |
+| `cf registrar registrations create` | ✅ | Cloudflare Registrar API + `--dry-run` |
+| `cf tools` | ✅ | Reports Rust CLI info & companion binaries (`cloudflared`, `docker`, `sqlite3`, `git`, `curl`) |
+
+### Local Simulation & Special Flags
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| `--local` & `--persist-to` for KV (namespaces, keys, values, TTL, bulk get) | ✅ | Persisted local store in `~/.config/cloudflare/state` |
+| `--local` & `--persist-to` for R2 (buckets, objects get/put/list/delete/bulk delete) | ✅ | Persisted local blobs & metadata |
+| `--local` & `--persist-to` for D1 (`raw`, `query`, `migrations list/apply`) | ✅ | Local SQLite database via `sqlite3` |
+| `--local` for Durable Objects / Workflows live Miniflare peers | ❌ | Requires Node.js Miniflare runtime |
+| `--temporary-account` / `--event-code` | ❌ | Cloudflare ephemeral claim-deployment flow not implemented |
 
 ---
 
